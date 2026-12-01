@@ -1496,8 +1496,12 @@ class ReturnsSyncV4:
 
                 # A combo variant's SKU packs several SAP item codes - credit one line per
                 # component, matching how the invoice was written.
-                for component_code, component_price, _ in bundle_sku.split_line(item_code, original_price, store_key):
-                    returned_items.append(dict(returned_item, ItemCode=component_code, UnitPrice=float(component_price)))
+                for component_code, component_price, _, component_discount in bundle_sku.split_line_discounted(
+                        item_code, original_price, returned_qty, returned_item.get("DiscountPercent"), store_key):
+                    component_item = dict(returned_item, ItemCode=component_code, UnitPrice=float(component_price))
+                    if component_discount:
+                        component_item["DiscountPercent"] = component_discount
+                    returned_items.append(component_item)
                     logger.info(f"Found returned item from return: {component_code}, Qty: {returned_qty}")
         
         return returned_items

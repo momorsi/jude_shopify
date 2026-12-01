@@ -785,9 +785,12 @@ class OrdersSalesSync:
                     
                     # A combo variant's SKU packs several SAP item codes ("MOD-0000007,FG-0000909").
                     # Expand it into one line per component - same quantity, price split by SAP
-                    # price list. DiscountPercent is a ratio so it carries over unchanged.
-                    for component_code, component_price, share in bundle_sku.split_line(item_code, original_price, store_key):
+                    # price list. Each component gets its own DiscountPercent so the lines add up to the cent.
+                    for component_code, component_price, share, component_discount in bundle_sku.split_line_discounted(
+                            item_code, original_price, invoice_qty, line_item.get("DiscountPercent"), store_key):
                         component_line = dict(line_item, ItemCode=component_code, UnitPrice=float(component_price))
+                        if component_discount:
+                            component_line["DiscountPercent"] = component_discount
                         if item.get("bundle_parent"):
                             component_line["FreeText"] = item["bundle_parent"]
                         if "U_ItemDiscountAmount" in component_line:

@@ -265,10 +265,50 @@ def split_line(sku: Any, unit_price: Decimal, store_key: str) -> List[Tuple[str,
     return lines
 
 
+def split_line_discounted(sku: Any, unit_price: Decimal, quantity: Any, discount_percent: Any,
+                          store_key: str) -> List[Tuple[str, Decimal, Decimal, Any]]:
+    """split_line, plus each component's own DiscountPercent.
+
+    One shared percent on every component lets SAP round each component line on its own,
+    so the document drifts a cent off what was paid. Instead the line's net total is split
+    like the price and each component gets the percent that lands exactly on its share.
+    SAP keeps 6 decimals of DiscountPercent, well within a cent at any realistic price.
+    """
+    gross = split_line(sku, unit_price, store_key)
+    if len(gross) == 1 or not discount_percent:
+        return [(code, price, share, discount_percent) for code, price, share in gross]
+    qty = Decimal(str(quantity))
+    net_total = (Decimal(unit_price) * qty * (1 - Decimal(str(discount_percent)) / 100)).quantize(_CENT, ROUND_HALF_UP)
+    result = []
+    for (code, price, share), (_, net, _) in zip(gross, split_line(sku, net_total, store_key)):
+        line_gross = price * qty
+        percent = (1 - net / line_gross) * 100 if line_gross else Decimal(str(discount_percent))
+        result.append((code, price, share, float(max(percent, Decimal(0)).quantize(Decimal("0.000001")))))
+    return result
+
+
 def demo():
     """Self-check: run with `python -m app.sync.sales.bundle_sku`."""
     _price_cache[("MOD-0000007", 1)] = Decimal("1500")
     _price_cache[("FG-0000909", 1)] = Decimal("3900")
+    # #13777 / #13562 components, at their SAP list 1 prices.
+    _price_cache[("MOD-0000013", 1)] = Decimal("4700")
+    _price_cache[("FG-0000919", 1)] = Decimal("3200")
+    _price_cache[("FG-0000917", 1)] = Decimal("3800")
+    _price_cache[("FG-0000923", 1)] = Decimal("3200")
+    _price_cache[("FG-0000918", 1)] = Decimal("3800")
+
+    # Discounted combo: the component lines, rounded per line like SAP, add up to exactly what was paid.
+    for sku, price, qty, pct, paid in [
+        ("MOD-0000013,FG-0000919,FG-0000917", "8800", 1, 10.0, "7920.00"),                        # #13777: was 7920.01
+        ("MOD-0000013,FG-0000923,FG-0000918,FG-0000919,FG-0000917", "12800", 1, 10.0, "11520.00"),  # #13562: was 11519.99
+        ("MOD-0000013,FG-0000919,FG-0000917", "8800", 3, 27.272727, "19200.00"),
+        ("MOD-0000007,FG-0000909", "5400", 2, 33.333333, "7200.00"),
+    ]:
+        lines = split_line_discounted(sku, Decimal(price), qty, pct, "local")
+        sap_total = sum((p * qty * (1 - Decimal(str(d)) / 100)).quantize(_CENT, ROUND_HALF_UP) for _, p, _, d in lines)
+        assert sap_total == Decimal(paid), (sku, sap_total, lines)
+    assert split_line_discounted("FG-0000909", Decimal("3900"), 1, 10.0, "local") == [("FG-0000909", Decimal("3900"), Decimal(1), 10.0)]
 
     # Plain SKU passes through untouched.
     assert split_line("FG-0000909", Decimal("3900"), "local") == [("FG-0000909", Decimal("3900"), Decimal(1))]
