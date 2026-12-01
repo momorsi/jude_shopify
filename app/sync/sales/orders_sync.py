@@ -1009,7 +1009,7 @@ class OrdersSalesSync:
                 'credit' in sku or 'credit' in name or 'credit' in variant_sku or
                 'prepaid' in sku or 'prepaid' in name or 'prepaid' in variant_sku or
                 # Check if this is Shopify's built-in gift card product type
-                item.get('variant', {}).get('product', {}).get('productType', '').lower() == 'gift card'
+                ((variant.get('product') or {}).get('productType') or '').lower() == 'gift card'
             )
             
             if is_gift_card:
