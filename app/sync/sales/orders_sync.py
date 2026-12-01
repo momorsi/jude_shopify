@@ -208,6 +208,7 @@ class OrdersSalesSync:
                             quantity
                             currentQuantity
                             sku
+                            customAttributes { key value }
                             lineItemGroup {
                                 id
                                 variantSku
@@ -2933,6 +2934,7 @@ class OrdersSalesSync:
                     # Continue with invoice creation even if gift card creation fails
             
             # Load SAP prices for any combo-variant SKUs before mapping (mapping is sync)
+            await bundle_sku.load_curation_components(shopify_order.get("node", shopify_order), store_key)
             bundle_sku.collapse_groups(shopify_order.get("node", shopify_order))
             await bundle_sku.prefetch_prices(shopify_order.get("node", shopify_order), store_key)
 

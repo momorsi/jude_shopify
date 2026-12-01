@@ -12,12 +12,14 @@ list 7 for international / USD, per configurations.json). The last component abs
 the rounding remainder so the split always adds back up to what the customer paid.
 """
 
+import json
 import re
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, Iterable, List, Tuple
 
 from app.core.config import config_settings
 from app.services.sap.client import sap_client
+from app.services.shopify.multi_store_client import multi_store_shopify_client
 from app.utils.logging import logger
 
 # (item_code, price_list) -> price. Prices change rarely and a sync run is short-lived.
@@ -97,6 +99,32 @@ async def prefetch_prices(order_node: Dict[str, Any], store_key: str) -> None:
     )
 
 
+async def load_curation_components(order_node: Dict[str, Any], store_key: str) -> None:
+    """Attach Simple Bundles' component list to each line carrying picks, for collapse_groups.
+
+    A separate query, only for orders that have such lines: in the batch order query the
+    metafield pushes Shopify's cost past its 1000-point limit.
+    """
+    items = [
+        e["node"] for e in order_node.get("lineItems", {}).get("edges", [])
+        if (e["node"].get("variant") or {}).get("id")
+        and any(not a["key"].startswith("_") for a in e["node"].get("customAttributes") or [])
+    ]
+    if not items:
+        return
+    result = await multi_store_shopify_client.execute_query(
+        store_key,
+        'query($ids: [ID!]!) { nodes(ids: $ids) { ... on ProductVariant { id '
+        'metafield(namespace: "simple_bundles", key: "bundled_variants") { value } } } }',
+        {"ids": sorted({item["variant"]["id"] for item in items})},
+    )
+    if result.get("msg") != "success":
+        raise ValueError(f"Could not load Simple Bundles components: {result.get('error')}")
+    by_id = {node["id"]: node.get("metafield") for node in result["data"]["nodes"] if node}
+    for item in items:
+        item["variant"]["metafield"] = by_id.get(item["variant"]["id"])
+
+
 def _simple_bundles_parent(item: Dict[str, Any]) -> str:
     """Line id of the bundle this line is a fully discounted Simple Bundles component of, or ""."""
     if Decimal(item["discountedUnitPriceSet"]["shopMoney"]["amount"]) != 0:
@@ -158,6 +186,26 @@ def collapse_groups(order_node: Dict[str, Any]) -> None:
         parent["bundle_parent"] = f"{parent.get('name')} ({parent['sku']})"[:100]
         logger.info(f"Build {parent['bundle_parent']} x{parent['quantity']} -> components {codes}")
         parent["sku"] = ",".join(codes)
+
+    # Web curations: one line with the parent SKU; the picks are only names in its attributes
+    # ("Charms: Halo Charm, Rhea Charm"). Simple Bundles' bundled_variants maps each name to its SKU.
+    for edge in edges:
+        item = edge.get("node", {})
+        metafield = (item.get("variant") or {}).get("metafield")
+        if not metafield or item.get("bundle_parent") or is_bundle(item.get("sku")):
+            continue
+        by_title = {v["product_title"]: v["sku"] for v in json.loads(metafield["value"])}
+        picks = [name.strip() for attr in item.get("customAttributes") or [] if not attr["key"].startswith("_")
+                 for name in attr["value"].split(",") if name.strip()]
+        unknown = [name for name in picks if not by_title.get(name)]
+        if unknown or not picks:
+            raise ValueError(
+                f"Curation '{item.get('name')}' ({item.get('sku')}): picks {unknown or 'none'} not found "
+                f"in its Simple Bundles components {sorted(by_title)}"
+            )
+        item["bundle_parent"] = f"{item.get('name')} ({item.get('sku')})"[:100]
+        logger.info(f"Curation {item['bundle_parent']} -> picks {picks}")
+        item["sku"] = ",".join(by_title[name] for name in picks)
 
     if folded_ids:
         order_node["lineItems"]["edges"] = [e for e in edges if e.get("node", {}).get("id") not in folded_ids]
@@ -290,6 +338,29 @@ def demo():
     assert [e["node"]["manualTitle"] for e in order["discountApplications"]["edges"]] == ["Staff"]
     collapse_groups(order)  # idempotent
     assert nodes["gid://shopify/LineItem/111"]["sku"] == "FG-0000909,MOD-0000007" and len(order["lineItems"]["edges"]) == 2
+
+    # Web curation: single line, picks named in attributes, resolved via Simple Bundles' component list.
+    pool = json.dumps([{"product_title": "House Studs", "sku": "MOD-0000007"}, {"product_title": "Rhea Charm", "sku": "FG-0000909"}])
+    curation = line("w", "signaturehoops", "8800.0", group=None)
+    curation["node"]["customAttributes"] = [{"key": "Base", "value": "House Studs"},
+                                            {"key": "Charms", "value": "Rhea Charm, Rhea Charm"}, {"key": "_tpo_add_by", "value": "1"}]
+    curation["node"]["variant"] = {"metafield": {"value": pool}}
+    order = {"lineItems": {"edges": [curation, line("x", "FG-0000001", "3000.0", group=None)]}}
+    collapse_groups(order)
+    assert curation["node"]["sku"] == "MOD-0000007,FG-0000909,FG-0000909", curation
+    collapse_groups(order)  # idempotent
+    assert curation["node"]["sku"] == "MOD-0000007,FG-0000909,FG-0000909" and len(order["lineItems"]["edges"]) == 2
+
+    # A pick missing from the component list fails loudly instead of guessing.
+    curation = line("w", "Signchaincharm", "18800.0", group=None)
+    curation["node"]["customAttributes"] = [{"key": "Base", "value": "House Collar Necklace"}]
+    curation["node"]["variant"] = {"metafield": {"value": pool}}
+    try:
+        collapse_groups({"lineItems": {"edges": [curation]}})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError for unknown curation pick")
 
     print("bundle_sku demo OK")
 

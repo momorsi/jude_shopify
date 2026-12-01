@@ -242,6 +242,7 @@ class ReturnsSyncV4:
                                             currentQuantity
                                             sku
                                             isGiftCard
+                                            customAttributes { key value }
                                             lineItemGroup {
                                                 id
                                                 variantSku
@@ -630,6 +631,7 @@ class ReturnsSyncV4:
                 return {"success": False, "return_id": return_id, "error": "No CardCode found in invoice"}
             
             # Extract returned items from return details
+            await bundle_sku.load_curation_components(order, store_key)
             bundle_sku.collapse_groups(order)
             await bundle_sku.prefetch_prices(order, store_key)
             returned_items = self._extract_items_from_return_details(return_details, order, invoice_result, store_key)
